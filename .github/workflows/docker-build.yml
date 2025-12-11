@@ -150,3 +150,20 @@ jobs:
             ghcr.io/${{ inputs.image_name }}:${{ env.tag_name }},
             ghcr.io/${{ inputs.image_name }}:latest
           wait_platforms: ${{ inputs.platforms }}
+
+  create-release:
+    runs-on: lansible-runners
+    # https://github.com/orgs/community/discussions/25692
+    if: ${{ contains(github.ref, 'refs/tags/') }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create Release
+        id: create_release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.ref }}
+          release_name: ${{ github.ref }}

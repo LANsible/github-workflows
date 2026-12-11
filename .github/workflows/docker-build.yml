@@ -24,34 +24,65 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build_sha:
-    runs-on: lansible-runners
+  # Convert the comma separated platforms input into a matrix with a native runner per platform
+  prepare:
+    runs-on: ubuntu-latest
     if: ${{ !contains(github.ref, 'refs/tags/') }}
-    timeout-minutes: 1440  # 24h
-    # https://docs.docker.com/build/ci/github-actions/examples/#multi-platform-images
+    outputs:
+      matrix: ${{ steps.platforms.outputs.matrix }}
+    steps:
+      - name: Create platform matrix
+        id: platforms
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          matrix=$(jq -cn --arg p "$PLATFORMS" '{include: [
+            $p | split(",")[] | gsub("\\s"; "") | select(. != "") | {
+              platform: .,
+              pair: gsub("/"; "-"),
+              runner: (if startswith("linux/arm") then "ubuntu-24.04-arm" else "ubuntu-latest" end)
+            }
+          ]}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    # https://docs.docker.com/build/ci/github-actions/multi-platform/#distribute-build-across-multiple-runners
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Only needed for platforms without a native runner (e.g. linux/arm/v7)
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
+        id: setup-buildx
         uses: docker/setup-buildx-action@v4
 
       # Setup cachedir which can be used to speedup builds
       # https://pythonspeed.com/articles/docker-cache-pip-downloads/
+      # Cache entries are immutable, so key on sha and restore the most recent one
       - name: Build Cache for Docker
+        id: cache
         uses: actions/cache@v6
         with:
-          key: docker-cache
-          path: cache/  # default cache-source of cache-dance action
+          key: docker-cache-${{ matrix.pair }}-${{ github.sha }}
+          restore-keys: docker-cache-${{ matrix.pair }}-
+          path: cache
 
-      # use the v1 container since that runs without node (just bash)
+      # Injects the cache before the build, extracts it again in the post step
       - name: Inject build-cache into docker
-        uses: reproducible-containers/buildkit-cache-dance/inject@v1.0.1
+        uses: reproducible-containers/buildkit-cache-dance@v3
         with:
-          cache-target: ${{ inputs.cache_dir }}
+          builder: ${{ steps.setup-buildx.outputs.name }}
+          cache-map: |
+            { "cache": "${{ inputs.cache_dir }}" }
+          skip-extraction: ${{ steps.cache.outputs.cache-hit }}
 
       - name: Login to Docker Hub
         uses: docker/login-action@v4
@@ -66,12 +97,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: ${{ inputs.platforms }}
-          push: true
+          platforms: ${{ matrix.platform }}
           build-args: ${{ inputs.build_args }}
           labels: |
             org.opencontainers.image.created=${{ steps.build_date.outputs.date }}
@@ -79,19 +110,66 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/main/README.md
             org.opencontainers.image.vendor=${{ github.repository_owner }}
-          tags: |
-            ${{ inputs.image_name }}:${{ github.sha }}
-            ghcr.io/${{ inputs.image_name }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          outputs: type=image,"name=${{ inputs.image_name }},ghcr.io/${{ inputs.image_name }}",push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.pair }}
+          cache-to: type=gha,scope=${{ matrix.pair }},mode=max
 
-      - name: Extract build-cache from docker
-        uses: reproducible-containers/buildkit-cache-dance/inject@v1.0.1
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v6
         with:
-          cache-target: ${{ inputs.cache_dir }}  # path in the docker container
+          name: digests-${{ matrix.pair }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Merge the per-platform digests into one multi-arch manifest tagged with the commit sha
+  build_sha:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v7
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Login to GHCR.io
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create manifest list and push
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ inputs.image_name }}
+        run: |
+          for repo in "${IMAGE}" "ghcr.io/${IMAGE}"; do
+            docker buildx imagetools create -t "${repo}:${GITHUB_SHA}" \
+              $(printf "${repo}@sha256:%s " *)
+            docker buildx imagetools inspect "${repo}:${GITHUB_SHA}"
+          done
 
   retag_branch:
-    runs-on: lansible-runners
+    runs-on: ubuntu-latest
     needs: build_sha
     steps:
       - name: Login to Docker Hub
@@ -120,7 +198,7 @@ jobs:
           wait_platforms: ${{ inputs.platforms }}
 
   retag_tag:
-    runs-on: lansible-runners
+    runs-on: ubuntu-latest
     # https://github.com/orgs/community/discussions/25692
     if: ${{ contains(github.ref, 'refs/tags/') }}
     steps:
@@ -152,7 +230,7 @@ jobs:
           wait_platforms: ${{ inputs.platforms }}
 
   create-release:
-    runs-on: lansible-runners
+    runs-on: ubuntu-latest
     # https://github.com/orgs/community/discussions/25692
     if: ${{ contains(github.ref, 'refs/tags/') }}
     steps:
